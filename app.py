@@ -75,9 +75,11 @@ try:
     db = get_store()
     df_all = load_df()
 except Exception as e:
-    st.error(f"구글 시트에 연결/읽기를 하지 못했습니다. 데이터 보호를 위해 모든 저장 기능을 중지합니다. ({type(e).__name__})")
+    st.error("구글 시트에 연결/읽기를 하지 못했습니다. 데이터 보호를 위해 모든 저장 기능을 중지합니다.")
+    st.code(f"{type(e).__name__}: {str(e)[:500]}")
+    st.caption("위 오류 내용을 확인하세요. (이 화면은 비밀번호 인증 후에만 보입니다)")
     st.stop()
-
+    
 df = df_all[~df_all["deleted"]].reset_index(drop=True)
 ev = logic.evaluate(df, rules)
 
