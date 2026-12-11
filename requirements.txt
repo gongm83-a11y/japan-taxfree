@@ -1,0 +1,7 @@
+streamlit
+pandas
+pillow
+gspread
+google-auth
+google-genai
+pytest

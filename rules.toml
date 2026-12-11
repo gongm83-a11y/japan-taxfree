@@ -1,0 +1,6 @@
+[rules]
+threshold_yen = 5000
+inclusive = true
+effective_date = "2026-11-01"
+verified_on = "2026-12-11"
+source_url = "https://www.mlit.go.jp/kankocho/tax-free/page01_000001_00028.html"
