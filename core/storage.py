@@ -34,11 +34,18 @@ class SheetStore:
         if not head:
             ws.append_row(cols, value_input_option="RAW")
         elif head != cols:
-            raise RuntimeError(f"'{title}' 시트의 헤더가 예상과 다릅니다: {head}")
+            if cols[:len(head)] == head:
+                # 구버전 헤더: 뒤에 새 열 이름만 추가 (기존 데이터는 그대로)
+                if ws.col_count < len(cols):
+                    ws.add_cols(len(cols) - ws.col_count)
+                cells = [gspread.Cell(1, i + 1, cols[i]) for i in range(len(head), len(cols))]
+                ws.update_cells(cells, value_input_option="RAW")
+            else:
+                raise RuntimeError(f"'{title}' 시트의 헤더가 예상과 다릅니다: {head}")
         return ws
 
     def list_all(self) -> pd.DataFrame:
-        values = self.ws.get_all_values()          # 실패하면 예외 -> 호출부에서 쓰기 중단
+        values = self.ws.get_all_values()
         if not values:
             raise RuntimeError("receipts 시트에서 헤더를 읽지 못했습니다.")
         n = len(COLS)
