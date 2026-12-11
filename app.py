@@ -170,7 +170,7 @@ with tab_add:
             else:
                 try:
                     raw = analyze(b, api_key=st.secrets.get("GEMINI_API_KEY", ""),
-                                  model=st.secrets.get("GEMINI_MODEL", "gemini-2.5-flash"))
+                                  model=st.secrets.get("GEMINI_MODEL", "gemini-3.8-flash"))
                     st.session_state.drafts[h] = {"name": f.name, "bytes": b,
                                                   "parsed": logic.parse_ai_result(raw)}
                 except AIError as e:
