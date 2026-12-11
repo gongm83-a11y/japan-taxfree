@@ -11,17 +11,26 @@ R8 = "8%(식품/의약품)"
 RMIX = "혼합(8%+10%)"
 RATES = [R10, R8, RMIX]
 
+DONE_OPTIONS = ["yes", "no", "unknown"]
+DONE_LABELS = {
+    "yes": "예 (면세 처리를 받음)",
+    "no": "아니오 (일반 결제)",
+    "unknown": "모름 / 기억 안 남",
+}
+
 COLS = [
     "id", "created_at", "date", "store", "store_group",
     "total_yen", "tax_yen", "rate_type",
     "include", "ai_taxfree_mark", "source",
     "checked_out", "refunded", "memo", "img_hash", "deleted",
+    "tax_estimated", "tax_free_done", "is_service",
 ]
-BOOL_COLS = ["include", "ai_taxfree_mark", "checked_out", "refunded", "deleted"]
-TEXT_COLS = ["id", "created_at", "date", "store", "store_group",
-             "rate_type", "source", "memo", "img_hash"]
+BOOL_COLS = ["include", "ai_taxfree_mark", "checked_out", "refunded",
+             "deleted", "tax_estimated", "is_service"]
+TEXT_COLS = ["id", "created_at", "date", "store", "store_group", "rate_type",
+             "source", "memo", "img_hash", "tax_free_done"]
 
-# 표기 흔들림 보정용 별칭 (정규화된 형태로 작성). 필요하면 본인이 추가.
+# 표기 흔들림 보정용 별칭 (정규화된 형태로 작성). 필요하면 추가.
 ALIASES = {
     "ドンキホーテ": "donki", "donquijote": "donki", "돈키호테": "donki",
     "マツモトキヨシ": "matsukiyo", "matsumotokiyoshi": "matsukiyo",
@@ -70,7 +79,6 @@ def normalize_store(name) -> str:
 
 # ---------- 세금 ----------
 def estimate_tax(total: int, rate_type: str):
-    """세율별 소비세 추정. 혼합은 추정 불가(None)."""
     if rate_type == R10:
         return int(round(total - total / 1.10))
     if rate_type == R8:
@@ -96,7 +104,7 @@ def parse_ai_result(raw: dict) -> dict:
         rate = R10
         tax = estimate_tax(total, rate) or 0
     return {
-        "date": normalize_date(raw.get("date")),   # 못 읽으면 "" (오늘로 대체하지 않음)
+        "date": normalize_date(raw.get("date")),
         "store": str(raw.get("store") or "").strip(),
         "total_yen": total,
         "tax_yen": tax,
@@ -109,25 +117,29 @@ def parse_ai_result(raw: dict) -> dict:
 
 
 # ---------- 레코드 ----------
-def make_record(*, date, store, store_group, total_yen, tax_yen, rate_type,
-                include, ai_taxfree_mark, source, memo, img_hash, now_iso) -> dict:
-    store = store.strip()
+def make_record(*, date, store, store_group, total_yen, tax_yen, rate_type, include,
+                ai_taxfree_mark, source, memo, img_hash, now_iso,
+                tax_estimated=False, tax_free_done="unknown", is_service=False) -> dict:
+    store = str(store).strip()
+    group = str(store_group or "").strip() or store
     return {
         "id": uuid.uuid4().hex, "created_at": now_iso,
-        "date": date.strip(), "store": store,
-        "store_group": (store_group or "").strip() or store,
+        "date": str(date).strip(), "store": store, "store_group": group,
         "total_yen": int(total_yen), "tax_yen": int(tax_yen),
         "rate_type": rate_type, "include": bool(include),
         "ai_taxfree_mark": bool(ai_taxfree_mark), "source": source,
         "checked_out": False, "refunded": False,
-        "memo": memo.strip(), "img_hash": img_hash, "deleted": False,
+        "memo": str(memo).strip(), "img_hash": img_hash, "deleted": False,
+        "tax_estimated": bool(tax_estimated),
+        "tax_free_done": tax_free_done if tax_free_done in DONE_OPTIONS else "unknown",
+        "is_service": bool(is_service),
     }
 
 
 def validate_record(rec: dict):
     """(errors, warnings). errors가 있으면 저장 불가."""
     errors, warns = [], []
-    if normalize_date(rec["date"]) != rec["date"] or not rec["date"]:
+    if not rec["date"] or normalize_date(rec["date"]) != rec["date"]:
         errors.append("날짜를 YYYY-MM-DD 형식의 실제 날짜로 입력하세요.")
     if not rec["store"].strip():
         errors.append("매장명을 입력하세요.")
@@ -168,34 +180,95 @@ def coerce_df(raw: pd.DataFrame) -> pd.DataFrame:
     for c in TEXT_COLS:
         df[c] = df[c].fillna("").astype(str).str.strip()
     df["store_group"] = df["store_group"].where(df["store_group"] != "", df["store"])
+    tfd = df["tax_free_done"].str.lower()
+    df["tax_free_done"] = tfd.where(tfd.isin(DONE_OPTIONS), "unknown")
     return df[df["id"] != ""].reset_index(drop=True)
 
 
-# ---------- 합산 판정 ----------
-def evaluate(df: pd.DataFrame, rules) -> pd.DataFrame:
-    out = df.copy()
-    if out.empty:
-        for c in ("supply", "group_supply"):
-            out[c] = pd.Series(dtype="int64")
-        out["gkey"] = pd.Series(dtype="object")
-        for c in ("qualifies", "pending"):
-            out[c] = pd.Series(dtype="bool")
-        return out
-    out["supply"] = (out["total_yen"] - out["tax_yen"]).clip(lower=0)
-    out["gkey"] = out["date"].astype(str) + "|" + out["store_group"].map(normalize_store)
-    counted = out["include"] & ~out["deleted"]
-    sums = out[counted].groupby("gkey")["supply"].sum()
-    out["group_supply"] = out["gkey"].map(sums).fillna(0).astype(int)
-    ok = (out["group_supply"] >= rules.threshold_yen) if rules.inclusive \
-        else (out["group_supply"] > rules.threshold_yen)
-    out["qualifies"] = counted & ok
-    out["pending"] = counted & ~ok
-    return out
+def with_record(df: pd.DataFrame, rec: dict) -> pd.DataFrame:
+    """미리보기용: 기존 장부에 가상의 레코드 한 건을 붙인 DataFrame."""
+    tmp = pd.concat([df, pd.DataFrame([rec])], ignore_index=True)
+    for c in BOOL_COLS:
+        tmp[c] = tmp[c].astype(bool)
+    for c in ("total_yen", "tax_yen"):
+        tmp[c] = tmp[c].astype(int)
+    return tmp
+
+
+# ---------- 판정 ----------
+def meets(supply: int, rules) -> bool:
+    return supply >= rules.threshold_yen if rules.inclusive else supply > rules.threshold_yen
 
 
 def shortfall(supply: int, rules) -> int:
     need = rules.threshold_yen - supply if rules.inclusive else rules.threshold_yen + 1 - supply
     return max(0, need)
+
+
+def judge(row, rules):
+    """한 영수증의 판정. (level, reasons, todos) 반환.
+    level: ok(충족 추정) / check(확인 필요) / wait(금액 부족) / no(대상 아님 추정) / excluded(집계 제외)"""
+    supply = int(row["group_supply"])
+    reasons, todos = [], []
+
+    if not bool(row["include"]):
+        return "excluded", ["'면세 대상으로 집계'가 해제된 영수증입니다."], []
+    if bool(row["is_service"]):
+        return "no", ["물품 구매가 아닌 서비스(식당·숙박·교통·입장권 등)는 일반적으로 면세 대상이 아닙니다. (공식 안내로 확인)"], []
+    done = str(row["tax_free_done"]).strip().lower() or "unknown"
+    if done == "no":
+        return "no", ["매장에서 면세 처리를 받지 않고 일반 결제한 영수증입니다. 사후에 인정되는지는 공식 안내로 확인하세요."], []
+
+    if not meets(supply, rules):
+        word = "이상" if rules.inclusive else "초과"
+        reasons.append(
+            f"같은 날·같은 매장 합산 세전 ¥{supply:,} (기준 ¥{rules.threshold_yen:,} {word}) "
+            f"→ ¥{shortfall(supply, rules):,} 부족")
+        todos.append("같은 날 같은 매장에서 추가 구매하거나, 같은 매장인데 이름이 달라 따로 집계된 영수증이 있으면 '합산 그룹명'을 똑같이 맞추세요.")
+        return "wait", reasons, todos
+
+    level = "ok"
+    reasons.append(f"같은 날·같은 매장 합산 세전 ¥{supply:,} → 금액 기준 충족")
+    if done == "yes":
+        reasons.append("매장에서 면세 처리를 받았다고 확인됨")
+        if str(row["source"]) == "ai" and not bool(row["ai_taxfree_mark"]):
+            reasons.append("AI는 면세 표기를 찾지 못했지만 직접 '면세 처리 받음'으로 확인하셨습니다.")
+    else:
+        level = "check"
+        reasons.append("매장에서 면세 처리를 받았는지 확인되지 않았습니다.")
+        todos.append("영수증·매장 안내로 면세 처리(여권 제시 등)를 받았는지 확인한 뒤 '면세 처리 여부'를 수정하세요.")
+    if bool(row["tax_estimated"]):
+        level = "check"
+        reasons.append("소비세가 영수증에서 읽은 값이 아니라 추정값입니다.")
+        todos.append("영수증에 인쇄된 실제 소비세액으로 수정하세요. (세전 금액 판정이 달라질 수 있습니다)")
+    if 0 <= supply - rules.threshold_yen < 100:
+        todos.append("기준 금액에 아슬아슬합니다. 할인·쿠폰·반올림 때문에 달라질 수 있으니 영수증 금액을 다시 확인하세요.")
+    return level, reasons, todos
+
+
+def evaluate(df: pd.DataFrame, rules) -> pd.DataFrame:
+    out = df.copy()
+    if out.empty:
+        for c in ("supply", "group_supply"):
+            out[c] = pd.Series(dtype="int64")
+        for c in ("gkey", "verdict", "reasons", "todos"):
+            out[c] = pd.Series(dtype="object")
+        for c in ("qualifies", "pending"):
+            out[c] = pd.Series(dtype="bool")
+        return out
+    out["supply"] = (out["total_yen"] - out["tax_yen"]).clip(lower=0)
+    out["gkey"] = out["date"].astype(str) + "|" + out["store_group"].map(normalize_store)
+    done = out["tax_free_done"].astype(str).str.strip().str.lower()
+    counted = out["include"] & ~out["deleted"] & ~out["is_service"] & (done != "no")
+    sums = out[counted].groupby("gkey")["supply"].sum()
+    out["group_supply"] = out["gkey"].map(sums).fillna(0).astype(int)
+    res = [judge(r, rules) for _, r in out.iterrows()]
+    out["verdict"] = [x[0] for x in res]
+    out["reasons"] = [x[1] for x in res]
+    out["todos"] = [x[2] for x in res]
+    out["qualifies"] = out["verdict"].isin(["ok", "check"])
+    out["pending"] = out["verdict"] == "wait"
+    return out
 
 
 def csv_safe(x) -> str:
