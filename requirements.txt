@@ -4,4 +4,4 @@ pillow
 gspread
 google-auth
 google-genai
-pytest
+tomli; python_version < "3.11"
