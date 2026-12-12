@@ -20,6 +20,8 @@ PROMPT = """
   "tax_8_yen": "8% 소비세액(안 보이면 null)",
   "has_tax_free_mark": "Tax-Free/Tax Refund/免税 등 면세 관련 표기나 환급용 QR이 보이면 true, 아니면 false",
   "is_service_or_dining": "식당·카페·숙박·교통·입장권이면 true, 상품 구매면 false",
+  "provider": "환급 회사명 (예: J-TaxRefund, Global Blue, JPrefund, PIE VAT. 영수증에 인쇄된 그대로, 안 보이면 null)",
+  "register_deadline_days": "환급 등록 기한 일수 숫자만 (예: 181일 이내면 181, 안 보이면 null)",
   "items_summary": "구매 품목 한 줄 요약"
 }
 """
@@ -28,7 +30,6 @@ _EXCLUDE = ("tts", "image", "audio", "embedding", "embed", "live", "veo", "image
 
 
 def list_models(api_key: str) -> list:
-    """이 API 키로 generateContent가 가능한 모델 이름 목록."""
     from google import genai
     client = genai.Client(api_key=api_key)
     out = []
