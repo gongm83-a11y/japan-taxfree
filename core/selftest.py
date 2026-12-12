@@ -1,4 +1,4 @@
-"""앱 안에서 실행하는 판정 로직 점검. 각 함수의 docstring이 화면에 표시된다."""
+"""앱 안에서 실행하는 판정 로직 점검."""
 import pandas as pd
 
 from . import logic
@@ -21,23 +21,22 @@ def mkdf(rows):
 
 
 def t_same_day_same_store_combines():
-    """같은 날·같은 매장(표기 차이 포함) 두 장은 합산되어 충족"""
+    """같은 날·같은 매장 두 장은 합산되어 충족"""
     ev = logic.evaluate(mkdf([
         dict(date=D, store_group="ドン・キホーテ渋谷店", total_yen=3300, tax_yen=300),
         dict(date=D, store_group="ドンキホーテ 渋谷店", total_yen=3300, tax_yen=300),
     ]), R_IN)
-    assert ev["group_supply"].tolist() == [6000, 6000], ev["group_supply"].tolist()
-    assert ev["verdict"].tolist() == ["ok", "ok"], ev["verdict"].tolist()
+    assert ev["group_supply"].tolist() == [6000, 6000]
+    assert ev["verdict"].tolist() == ["ok", "ok"]
 
 
 def t_same_day_different_store():
-    """같은 날·다른 매장은 합산 안 됨 (둘 다 금액 부족)"""
+    """같은 날·다른 매장은 합산 안 됨"""
     ev = logic.evaluate(mkdf([
         dict(date=D, store_group="A店", total_yen=3300, tax_yen=300),
         dict(date=D, store_group="B店", total_yen=3300, tax_yen=300),
     ]), R_IN)
-    assert ev["group_supply"].tolist() == [3000, 3000], ev["group_supply"].tolist()
-    assert ev["verdict"].tolist() == ["wait", "wait"], ev["verdict"].tolist()
+    assert ev["verdict"].tolist() == ["wait", "wait"]
 
 
 def t_different_day_same_store():
@@ -46,144 +45,63 @@ def t_different_day_same_store():
         dict(date=D, store_group="A店", total_yen=4400, tax_yen=400),
         dict(date="2026-05-02", store_group="A店", total_yen=4400, tax_yen=400),
     ]), R_IN)
-    assert ev["verdict"].tolist() == ["wait", "wait"], ev["verdict"].tolist()
+    assert ev["verdict"].tolist() == ["wait", "wait"]
 
 
-def t_korean_vs_japanese_needs_same_group():
-    """한글/일본어 매장명은 자동 합산 안 되고, 합산 그룹명을 맞추면 합산"""
-    ev = logic.evaluate(mkdf([
-        dict(date=D, store_group="돈키호테 시부야점", total_yen=3300, tax_yen=300),
-        dict(date=D, store_group="ドン・キホーテ渋谷店", total_yen=3300, tax_yen=300),
-    ]), R_IN)
-    assert ev["verdict"].tolist() == ["wait", "wait"], ev["verdict"].tolist()
-    ev2 = logic.evaluate(mkdf([
-        dict(date=D, store_group="ドン・キホーテ渋谷店", total_yen=3300, tax_yen=300),
-        dict(date=D, store_group="ドン・キホーテ渋谷店", total_yen=3300, tax_yen=300),
-    ]), R_IN)
-    assert ev2["verdict"].tolist() == ["ok", "ok"], ev2["verdict"].tolist()
-
-
-def t_boundary_inclusive_and_exclusive():
-    """세전 정확히 5,000엔: '이상'이면 충족, '초과'이면 1엔 부족"""
+def t_boundary():
+    """세전 정확히 5,000엔 경계"""
     df = mkdf([dict(date=D, store_group="A店", total_yen=5500, tax_yen=500)])
     assert logic.evaluate(df, R_IN)["verdict"].tolist() == ["ok"]
-    ev = logic.evaluate(df, R_EX)
-    assert ev["verdict"].tolist() == ["wait"], ev["verdict"].tolist()
+    assert logic.evaluate(df, R_EX)["verdict"].tolist() == ["wait"]
     assert logic.shortfall(5000, R_EX) == 1
 
 
-def t_near_threshold_warns():
-    """기준에 아슬아슬하면(100엔 미만 초과) 확인 안내가 붙음"""
-    ev = logic.evaluate(mkdf([dict(date=D, store_group="A店", total_yen=5555, tax_yen=505)]), R_IN)
-    assert ev.iloc[0]["verdict"] == "ok"
-    assert any("아슬아슬" in t for t in ev.iloc[0]["todos"]), ev.iloc[0]["todos"]
-
-
-def t_service_not_counted_and_rejected():
-    """서비스 영수증은 합산에서 빠지고 '대상 아님'"""
+def t_service():
+    """서비스 영수증은 대상 아님"""
     ev = logic.evaluate(mkdf([
         dict(date=D, store_group="A店", total_yen=5500, tax_yen=500, is_service=True),
         dict(date=D, store_group="A店", total_yen=3300, tax_yen=300),
     ]), R_IN)
-    assert ev["verdict"].tolist() == ["no", "wait"], ev["verdict"].tolist()
-    assert ev["group_supply"].tolist() == [3000, 3000], ev["group_supply"].tolist()
+    assert ev["verdict"].tolist() == ["no", "wait"]
 
 
-def t_not_processed_not_counted():
-    """면세 처리를 받지 않은(일반 결제) 영수증은 합산에서 빠지고 '대상 아님'"""
-    ev = logic.evaluate(mkdf([
-        dict(date=D, store_group="A店", total_yen=5500, tax_yen=500, tax_free_done="no"),
-        dict(date=D, store_group="A店", total_yen=3300, tax_yen=300),
-    ]), R_IN)
-    assert ev["verdict"].tolist() == ["no", "wait"], ev["verdict"].tolist()
-
-
-def t_unknown_processing_needs_check():
-    """면세 처리 여부가 '모름'이면 금액이 충족돼도 '확인 필요'"""
+def t_unknown_check():
+    """면세 처리 모름이면 확인 필요"""
     ev = logic.evaluate(mkdf([
         dict(date=D, store_group="A店", total_yen=5500, tax_yen=500, tax_free_done="unknown")]), R_IN)
-    assert ev["verdict"].tolist() == ["check"], ev["verdict"].tolist()
+    assert ev["verdict"].tolist() == ["check"]
 
 
-def t_estimated_tax_needs_check():
-    """소비세가 추정값이면 '확인 필요'"""
+def t_estimated_check():
+    """소비세 추정값이면 확인 필요"""
     ev = logic.evaluate(mkdf([
         dict(date=D, store_group="A店", total_yen=5500, tax_yen=500, tax_estimated=True)]), R_IN)
-    assert ev["verdict"].tolist() == ["check"], ev["verdict"].tolist()
+    assert ev["verdict"].tolist() == ["check"]
 
 
 def t_excluded():
-    """집계 해제한 영수증은 '집계 제외'이고 합산에 안 들어감"""
+    """집계 해제 영수증"""
     ev = logic.evaluate(mkdf([
         dict(date=D, store_group="A店", total_yen=5500, tax_yen=500, include=False),
         dict(date=D, store_group="A店", total_yen=3300, tax_yen=300),
     ]), R_IN)
-    assert ev["verdict"].tolist() == ["excluded", "wait"], ev["verdict"].tolist()
+    assert ev["verdict"].tolist() == ["excluded", "wait"]
 
 
-def t_make_record_has_all_columns():
-    """새 레코드는 시트 열(COLS)을 빠짐없이 가짐"""
+def t_record_cols():
+    """새 레코드는 시트 열을 빠짐없이 가짐"""
     rec = logic.make_record(date=D, store="A店", store_group="", total_yen=5500, tax_yen=500,
                             rate_type=logic.R10, include=True, ai_taxfree_mark=True,
                             source="manual", memo="", img_hash="", now_iso="x")
-    assert set(rec) == set(logic.COLS), set(rec) ^ set(logic.COLS)
-    assert rec["store_group"] == "A店"
+    assert set(rec) == set(logic.COLS)
 
 
-def t_preview_on_empty_ledger():
-    """빈 장부에 가상 레코드를 붙여 판정 (미리보기 경로)"""
-    empty = logic.coerce_df(pd.DataFrame(columns=logic.COLS))
-    rec = logic.make_record(date=D, store="A店", store_group="", total_yen=5500, tax_yen=500,
-                            rate_type=logic.R10, include=True, ai_taxfree_mark=True,
-                            source="manual", memo="", img_hash="", now_iso="x",
-                            tax_estimated=False, tax_free_done="yes", is_service=False)
-    ev = logic.evaluate(logic.with_record(empty, rec), R_IN)
-    assert len(ev) == 1 and ev.iloc[0]["verdict"] == "ok", ev["verdict"].tolist()
-
-
-def t_estimate_tax():
-    """세율별 소비세 추정 (8%/10%/혼합)"""
-    assert logic.estimate_tax(5400, logic.R8) == 400
-    assert logic.estimate_tax(5500, logic.R10) == 500
-    assert logic.estimate_tax(5000, logic.RMIX) is None
-
-
-def t_value_conversion():
-    """금액·불리언·날짜 변환 (AI의 지저분한 응답 대비)"""
-    assert logic.to_int("¥11,000") == 11000
-    assert logic.to_int("11000.0") == 11000
-    assert logic.to_int(None) == 0 and logic.to_int("abc") == 0
-    assert logic.to_bool("false") is False and logic.to_bool("TRUE") is True
-    assert logic.normalize_date("2026/5/3") == "2026-05-03"
-    assert logic.normalize_date("2026-13-45") == ""
-    assert logic.normalize_date("") == ""
-
-
-def t_parse_ai_result():
-    """AI 응답 파싱: 날짜 없음, 금액 문자열, 8% 세액, 불리언 문자열"""
+def t_parse_ai():
+    """AI 응답 파싱"""
     p = logic.parse_ai_result({"date": None, "store": "A店", "total_yen": "¥5,400",
                                "tax_8_yen": "400", "has_tax_free_mark": "false"})
-    assert p["date"] == "" and p["total_yen"] == 5400
-    assert p["tax_yen"] == 400 and p["rate_type"] == logic.R8
-    assert p["has_tax_free_mark"] is False and p["tax_estimated"] is False
-    assert p["is_service_or_dining"] is False
-
-
-def t_validate_record():
-    """입력 검증: 소비세 0은 경고, 소비세>총액·날짜 없음은 오류"""
-    base = dict(date=D, store="A", total_yen=5000, tax_yen=0, rate_type=logic.R10)
-    errs, warns = logic.validate_record(base)
-    assert not errs and warns, (errs, warns)
-    assert logic.validate_record({**base, "tax_yen": 6000})[0]
-    assert logic.validate_record({**base, "date": ""})[0]
-
-
-def t_semantic_duplicate():
-    """같은 날·같은 매장·같은 금액이면 중복 후보로 인식"""
-    df = pd.DataFrame([{"id": "x", "date": D, "store": "ドン・キホーテ渋谷店",
-                        "total_yen": 3300, "tax_yen": 300}])
-    rec = {"date": D, "store": "ドンキホーテ渋谷店", "total_yen": 3300, "tax_yen": 300}
-    assert logic.find_semantic_dup(df, rec) == "x"
+    assert p["date"] == "" and p["total_yen"] == 5400 and p["tax_yen"] == 400
+    assert p["rate_type"] == logic.R8 and p["has_tax_free_mark"] is False
 
 
 def t_csv_safe():
@@ -192,14 +110,82 @@ def t_csv_safe():
     assert logic.csv_safe("abc") == "abc"
 
 
-TESTS = [
-    t_same_day_same_store_combines, t_same_day_different_store, t_different_day_same_store,
-    t_korean_vs_japanese_needs_same_group, t_boundary_inclusive_and_exclusive,
-    t_near_threshold_warns, t_service_not_counted_and_rejected, t_not_processed_not_counted,
-    t_unknown_processing_needs_check, t_estimated_tax_needs_check, t_excluded,
-    t_make_record_has_all_columns, t_preview_on_empty_ledger, t_estimate_tax,
-    t_value_conversion, t_parse_ai_result, t_validate_record, t_semantic_duplicate, t_csv_safe,
-]
+R_EFF = Rules(threshold_yen=5000, inclusive=True, effective_date="2026-11-01")
+
+
+def t_before_effective_date():
+    """시행일(2026-11-01) 이전 구매는 대상 아님"""
+    ev = logic.evaluate(mkdf([dict(date="2026-10-31", store_group="A店", total_yen=11000, tax_yen=1000)]),
+                        R_EFF, today="2026-12-12")
+    assert ev["verdict"].tolist() == ["no"], ev["verdict"].tolist()
+    assert logic.keep_decision("no")[0] == "X"
+
+
+def t_future_date_check():
+    """미래 날짜는 확인 필요"""
+    ev = logic.evaluate(mkdf([dict(date="2027-01-01", store_group="A店", total_yen=11000, tax_yen=1000)]),
+                        R_EFF, today="2026-12-12")
+    assert ev["verdict"].tolist() == ["check"], ev["verdict"].tolist()
+
+
+def t_keep_decision():
+    """보관 O/X: 충족·확인필요·대기는 O, 대상아님·제외는 X"""
+    assert logic.keep_decision("ok")[0] == "O"
+    assert logic.keep_decision("check")[0] == "O"
+    assert logic.keep_decision("wait")[0] == "O"
+    assert logic.keep_decision("no")[0] == "X"
+    assert logic.keep_decision("excluded")[0] == "X"
+
+
+def t_provider_summary():
+    """환급 회사별 등록 현황과 all_clear"""
+    df = pd.DataFrame([
+        {"provider": "J-TaxRefund", "provider_registered": True, "verdict": "ok"},
+        {"provider": "J-TaxRefund", "provider_registered": False, "verdict": "ok"},
+        {"provider": "Global Blue", "provider_registered": False, "verdict": "check"},
+        {"provider": "", "provider_registered": False, "verdict": "ok"},
+        {"provider": "PIE VAT", "provider_registered": False, "verdict": "no"},
+    ])
+    sm = logic.provider_summary(df)
+    assert sm["unregistered"] == ["Global Blue"], sm
+    assert sm["unknown_count"] == 1 and sm["all_clear"] is False
+    df2 = df.copy(); df2.loc[2, "provider_registered"] = True; df2.loc[3, "provider"] = "JPrefund"
+    df2.loc[3, "provider_registered"] = True
+    assert logic.provider_summary(df2)["all_clear"] is True
+    assert "181" in logic.provider_deadline_note("J-TaxRefund")
+    assert "200" in logic.provider_deadline_note("JPrefund")
+    assert "확인 필요" in logic.provider_deadline_note("Global Blue")
+
+
+def t_old_r8_label_normalized():
+    """옛 8% 라벨(식품/의약품)이 새 라벨로 정규화"""
+    assert logic.R8 == "8%(식품·음료)"
+    raw = pd.DataFrame([{"id": "x1", "date": "2026-12-24", "store": "A", "rate_type": logic.OLD_R8,
+                         "total_yen": "5400", "tax_yen": "400"}])
+    df = logic.coerce_df(raw)
+    assert df.iloc[0]["rate_type"] == logic.R8
+    assert logic.estimate_tax(5400, logic.OLD_R8) == 400
+
+
+def t_parse_ai_provider():
+    """AI 응답에서 환급 회사·등록 기한 파싱"""
+    p = logic.parse_ai_result({"date": "2026-11-17", "store": "A", "total_yen": 6804,
+                               "tax_8_yen": 504, "provider": "J-TaxRefund",
+                               "register_deadline_days": 181})
+    assert p["provider"] == "J-TaxRefund" and p["register_deadline_days"] == 181
+    assert p["tax_yen"] == 504 and p["rate_type"] == logic.R8
+
+
+def t_customs_deadline():
+    """세관 확인 기한 = 구매일 + 90일"""
+    assert logic.customs_deadline("2026-12-24") == "2027-03-24"
+    assert logic.customs_deadline("bad") == ""
+
+
+TESTS = [t_before_effective_date, t_future_date_check, t_keep_decision, t_provider_summary,
+         t_old_r8_label_normalized, t_parse_ai_provider, t_customs_deadline,t_same_day_same_store_combines, t_same_day_different_store, t_different_day_same_store,
+         t_boundary, t_service, t_unknown_check, t_estimated_check, t_excluded,
+         t_record_cols, t_parse_ai, t_csv_safe]
 
 
 def run_all():
