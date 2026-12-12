@@ -1,9 +1,8 @@
 import base64
 import hashlib
-import hmac
 import json
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import streamlit as st
@@ -18,26 +17,6 @@ from core.storage import SheetStore
 st.set_page_config(page_title="일본 면세 트래커(개인용)", page_icon="🧾", layout="centered")
 JST = timezone(timedelta(hours=9))
 rules = load_rules()
-
-
-# ---------- 접근 보호 ----------
-def gate():
-    pw = st.secrets.get("APP_PASSWORD", "")
-    if not pw or st.session_state.get("authed"):
-        return
-    with st.form("login"):
-        entered = st.text_input("비밀번호", type="password")
-        ok = st.form_submit_button("열기")
-    if ok:
-        if hmac.compare_digest(entered.encode("utf-8"), pw.encode("utf-8")):
-            st.session_state.authed = True
-            st.rerun()
-        else:
-            st.error("비밀번호가 다릅니다.")
-    st.stop()
-
-
-gate()
 
 
 # ---------- 저장소 / 캐시 ----------
@@ -77,12 +56,11 @@ try:
 except Exception as e:
     st.error("구글 시트에 연결/읽기를 하지 못했습니다. 데이터 보호를 위해 모든 저장 기능을 중지합니다.")
     st.code(f"{type(e).__name__}: {str(e)[:500]}")
-    st.caption("위 오류 내용을 확인하세요. (이 화면은 비밀번호 인증 후에만 보입니다)")
+    st.caption("위 오류 내용을 확인하세요.")
     st.stop()
-    
+
 df = df_all[~df_all["deleted"]].reset_index(drop=True)
 ev = logic.evaluate(df, rules)
-
 
 # ---------- 공용 도구 ----------
 LEVEL_UI = {
@@ -98,7 +76,17 @@ def now_iso():
     return datetime.now(JST).isoformat(timespec="seconds")
 
 
+def show_keep(level):
+    """보관 O/X를 크게 표시. 사진 올리고 바로 판단하기 위한 것."""
+    ox, msg = logic.keep_decision(level)
+    if ox == "O":
+        st.success(f"# ⭕ O — {msg}")
+    else:
+        st.error(f"# ❌ X — {msg}")
+
+
 def show_verdict(level, reasons, todos, note=True):
+    show_keep(level)
     title, kind = LEVEL_UI[level]
     body = f"**{title}**\n\n" + "\n".join(f"- {x}" for x in reasons)
     if todos:
@@ -127,7 +115,8 @@ def record_inputs(key, d):
     total = c3.number_input("결제 총액(¥)", min_value=0, step=100, value=int(d["total_yen"]), key=f"{key}_total")
     tax = c4.number_input("소비세(¥) (0이면 자동 계산)", min_value=0, step=10, value=int(d["tax_yen"]), key=f"{key}_tax")
     rate = c5.selectbox("세율", logic.RATES,
-                        index=logic.RATES.index(d["rate_type"]) if d["rate_type"] in logic.RATES else 0,
+                        index=logic.RATES.index(logic.normalize_rate(d["rate_type"]))
+                        if logic.normalize_rate(d["rate_type"]) in logic.RATES else 0,
                         key=f"{key}_rate")
     dv = d["tax_free_done"] if d["tax_free_done"] in logic.DONE_OPTIONS else "unknown"
     done = st.radio("매장에서 면세 처리를 받았나요? (여권 제시 등 면세 절차)", logic.DONE_OPTIONS,
@@ -136,10 +125,17 @@ def record_inputs(key, d):
     c6, c7 = st.columns(2)
     is_service = c6.checkbox("식당·숙박·교통 등 서비스 영수증", value=bool(d["is_service"]), key=f"{key}_svc")
     include = c7.checkbox("장부에 면세 대상으로 집계", value=bool(d["include"]), key=f"{key}_inc")
+    c8, c9 = st.columns(2)
+    provider = c8.text_input("환급 회사 (예: J-TaxRefund, Global Blue · 모르면 비움)",
+                             value=d.get("provider", ""), key=f"{key}_provider")
+    provider_registered = c9.checkbox("이 환급 회사에 등록 완료",
+                                      value=bool(d.get("provider_registered", False)),
+                                      key=f"{key}_preg")
     memo = st.text_input("메모", value=d["memo"], key=f"{key}_memo")
     return {"date": date_s, "store": store, "store_group": group, "total_yen": int(total),
             "tax_yen": int(tax), "rate_type": rate, "tax_free_done": done,
-            "is_service": is_service, "include": include, "memo": memo}
+            "is_service": is_service, "include": include, "memo": memo,
+            "provider": provider, "provider_registered": provider_registered}
 
 
 def build_rec(v, d, *, source, img_hash):
@@ -156,7 +152,8 @@ def build_rec(v, d, *, source, img_hash):
         rate_type=v["rate_type"], include=v["include"],
         ai_taxfree_mark=bool(d.get("ai_taxfree_mark", False)), source=source,
         memo=v["memo"], img_hash=img_hash, now_iso=now_iso(), tax_estimated=est,
-        tax_free_done=v["tax_free_done"], is_service=v["is_service"])
+        tax_free_done=v["tax_free_done"], is_service=v["is_service"],
+        provider=v.get("provider", ""), provider_registered=v.get("provider_registered", False))
 
 
 def save_record(rec, img_bytes=None) -> bool:
@@ -238,6 +235,10 @@ if "fx" not in st.session_state:
         st.session_state.fx_note = "⚠️ 자동 조회 실패 — 직접 입력하세요(임의 기본값)"
 st.sidebar.number_input("환율 (100엔당 원)", 100, 3000, step=5, key="fx")
 st.sidebar.caption(st.session_state.fx_note)
+
+departure = st.sidebar.date_input("✈️ 출국일", value=date(2026, 12, 26), key="departure")
+st.sidebar.caption("세관 확인은 구매일로부터 90일 이내, 출국 전 공항에서 합니다.")
+
 if st.sidebar.button("🔄 시트 새로고침"):
     load_df.clear()
     st.rerun()
@@ -254,13 +255,6 @@ with st.sidebar.expander("🧪 자가 점검"):
         (st.success if passed == len(results) else st.error)(f"{passed}/{len(results)} 통과")
         for name, ok, detail in results:
             st.write(("✅ " if ok else "❌ ") + name + (f" — {detail}" if detail else ""))
-
-if st.secrets.get("APP_PASSWORD", ""):
-    if st.sidebar.button("🔒 잠금"):
-        st.session_state.authed = False
-        st.rerun()
-else:
-    st.sidebar.warning("APP_PASSWORD가 없어 누구나 접근할 수 있습니다.")
 
 # ---------- 상단 ----------
 st.title("🧾 일본 면세 트래커")
@@ -287,6 +281,20 @@ c3.metric("세관 확인", f"{int(q['checked_out'].sum())}/{len(q)}")
 c3.caption("충족+확인필요 기준")
 c4.metric("입금 완료", f"{int(q['refunded'].sum())}/{len(q)}")
 st.caption("예상 환급은 '충족 추정' 건의 세액 합계이며, 수수료·환율에 따라 실제 입금액은 다를 수 있습니다.")
+
+# 환급 회사 등록 현황 (한눈에)
+psum = logic.provider_summary(ev)
+if len(q):
+    if psum["all_clear"]:
+        st.success("✅ 환급 회사 등록 ALL CLEAR — 모든 환급 회사에 등록 완료로 표시돼 있습니다.")
+    else:
+        lines = []
+        for e in psum["providers"]:
+            mark = "✅ 등록 완료" if e["registered"] else "❌ 미등록"
+            lines.append(f"- {mark} · **{e['provider']}** ({e['count']}건) — {e['deadline_note']}")
+        if psum["unknown_count"]:
+            lines.append(f"- ⚠️ 환급 회사 미확인 {psum['unknown_count']}건 — 영수증에서 회사명을 확인해 입력하세요.")
+        st.warning("**환급 회사 등록 현황** (회사마다 따로 등록해야 합니다)\n\n" + "\n".join(lines))
 
 tab_add, tab_ledger, tab_sim, tab_guide = st.tabs(["📸 등록", "📒 장부", "🧮 판정 계산기", "ℹ️ 안내"])
 
@@ -321,13 +329,17 @@ with tab_add:
     for h, dr in list(st.session_state.drafts.items()):
         p = dr["parsed"]
         key = f"dr_{h[:16]}"
+        memo = p["memo"]
+        if p.get("register_deadline_days"):
+            memo = (memo + f" [등록 기한 {p['register_deadline_days']}일]").strip()
         dflt = {
             "date": p["date"], "store": p["store"], "store_group": "",
             "total_yen": p["total_yen"], "tax_yen": p["tax_yen"], "rate_type": p["rate_type"],
             "include": not p["is_service_or_dining"], "is_service": p["is_service_or_dining"],
             "tax_free_done": "yes" if p["has_tax_free_mark"] else "unknown",
-            "memo": p["memo"], "ai_taxfree_mark": p["has_tax_free_mark"],
+            "memo": memo, "ai_taxfree_mark": p["has_tax_free_mark"],
             "tax_estimated": p["tax_estimated"],
+            "provider": p.get("provider", ""), "provider_registered": False,
         }
         with st.container(border=True):
             st.markdown(f"**🧾 확인 대기: {dr['name']}**")
@@ -341,6 +353,9 @@ with tab_add:
                 st.warning("소비세가 영수증에서 읽히지 않아 10%로 추정했습니다. 영수증과 대조하세요.")
             if not p["date"]:
                 st.warning("날짜를 읽지 못했습니다. 직접 입력하세요.")
+            if p.get("provider"):
+                st.info(f"AI: 환급 회사 '{p['provider']}'로 읽었습니다. "
+                        f"{logic.provider_deadline_note(p['provider'])}. 등록했으면 아래에서 체크하세요.")
 
             v = record_inputs(key, dflt)
             rec = build_rec(v, dflt, source="ai", img_hash=h)
@@ -374,7 +389,8 @@ with tab_add:
         md = {"date": datetime.now(JST).date().isoformat(), "store": "", "store_group": "",
               "total_yen": 0, "tax_yen": 0, "rate_type": logic.R10, "include": True,
               "is_service": False, "tax_free_done": "yes", "memo": "",
-              "ai_taxfree_mark": False, "tax_estimated": False}
+              "ai_taxfree_mark": False, "tax_estimated": False,
+              "provider": "", "provider_registered": False}
         mv = record_inputs(mk, md)
         mrec = build_rec(mv, md, source="manual", img_hash="")
         m_errs, m_warns = logic.validate_record(mrec)
@@ -406,7 +422,9 @@ def render_edit(r):
          "total_yen": int(r["total_yen"]), "tax_yen": int(r["tax_yen"]), "rate_type": r["rate_type"],
          "include": bool(r["include"]), "is_service": bool(r["is_service"]),
          "tax_free_done": r["tax_free_done"], "memo": r["memo"],
-         "ai_taxfree_mark": bool(r["ai_taxfree_mark"]), "tax_estimated": bool(r["tax_estimated"])}
+         "ai_taxfree_mark": bool(r["ai_taxfree_mark"]), "tax_estimated": bool(r["tax_estimated"]),
+         "provider": str(r.get("provider", "") or ""),
+         "provider_registered": bool(r.get("provider_registered", False))}
     st.markdown("##### ✏️ 수정")
     v = record_inputs(f"ed_{rid}", d)
     rec = build_rec(v, d, source=str(r["source"]), img_hash=str(r["img_hash"]))
@@ -422,7 +440,8 @@ def render_edit(r):
     s1, s2 = st.columns(2)
     if s1.button("💾 저장", type="primary", key=f"es_{rid}", disabled=bool(errs)):
         keys = ["date", "store", "store_group", "total_yen", "tax_yen", "rate_type", "include",
-                "memo", "tax_estimated", "tax_free_done", "is_service"]
+                "memo", "tax_estimated", "tax_free_done", "is_service",
+                "provider", "provider_registered"]
         saved = False
         try:
             db.update_fields(rid, {k: rec[k] for k in keys})
@@ -441,23 +460,40 @@ def render_edit(r):
 
 def render_row(r):
     rid = r["id"]
+    ox, keep_msg = logic.keep_decision(r["verdict"])
+    st.markdown(f"## {'⭕ O' if ox == 'O' else '❌ X'} — {keep_msg}")
     st.markdown(f"**¥{int(r['total_yen']):,}** (소비세 ¥{int(r['tax_yen']):,}) · {r['store']} · {r['rate_type']}  \n"
                 f"{LEVEL_UI[r['verdict']][0]}")
     if r["memo"]:
         st.caption(r["memo"])
     st.caption(f"면세 처리: {logic.DONE_LABELS.get(r['tax_free_done'], '모름')}"
                + (" · ⚠️ 소비세 추정값" if r["tax_estimated"] else ""))
+    provider = str(r.get("provider", "") or "").strip()
+    if r["qualifies"]:
+        if provider:
+            reg = "✅ 등록 완료" if bool(r.get("provider_registered", False)) else "❌ 미등록"
+            st.caption(f"환급 회사: {provider} · {reg} · {logic.provider_deadline_note(provider)}")
+        else:
+            st.caption("환급 회사: ⚠️ 미확인 — 영수증에서 회사명을 확인해 수정에서 입력하세요.")
+        dl = logic.customs_deadline(str(r["date"]))
+        if dl:
+            st.caption(f"🛫 세관 확인 기한: 구매일 + 90일 = {dl} (출국일 {departure.isoformat()})")
+            if departure.isoformat() > dl:
+                st.warning(f"출국일({departure.isoformat()})이 세관 확인 기한({dl})을 넘습니다. "
+                           "이 영수증은 기한 안에 세관 확인을 받을 수 없습니다.")
     with st.expander("판정 근거 보기"):
         for x in r["reasons"]:
             st.write(f"- {x}")
         for x in r["todos"]:
             st.write(f"👉 {x}")
     if r["qualifies"]:
-        a, b = st.columns(2)
+        a, b, c = st.columns(3)
         a.checkbox("🛫 공항 세관 확인 완료", value=bool(r["checked_out"]), key=f"co_{rid}",
                    on_change=on_flag, args=(rid, "checked_out", f"co_{rid}"))
         b.checkbox("💸 환급 입금 완료", value=bool(r["refunded"]), key=f"rf_{rid}",
                    on_change=on_flag, args=(rid, "refunded", f"rf_{rid}"))
+        c.checkbox("🏢 환급 회사 등록 완료", value=bool(r.get("provider_registered", False)),
+                   key=f"pr_{rid}", on_change=on_flag, args=(rid, "provider_registered", f"pr_{rid}"))
         if r["refunded"] and not r["checked_out"]:
             st.caption("⚠️ 세관 확인 없이 입금 완료로 표시되어 있습니다. 확인하세요.")
     x, y, z = st.columns(3)
@@ -545,15 +581,16 @@ with tab_ledger:
         view = ev[masks[flt]].sort_values(["date", "gkey"], ascending=[False, True])
 
         exp = ev[["date", "store", "store_group", "total_yen", "tax_yen", "rate_type", "verdict",
-                  "tax_free_done", "checked_out", "refunded", "memo"]].copy()
+                  "tax_free_done", "provider", "provider_registered",
+                  "checked_out", "refunded", "memo"]].copy()
         exp["verdict"] = exp["verdict"].map(lambda x: LEVEL_UI[x][0])
         exp["tax_free_done"] = exp["tax_free_done"].map(lambda x: logic.DONE_LABELS.get(x, "모름"))
-        for c in ("checked_out", "refunded"):
+        for c in ("provider_registered", "checked_out", "refunded"):
             exp[c] = exp[c].map(lambda b: "O" if b else "X")
-        for c in ("store", "store_group", "memo"):
+        for c in ("store", "store_group", "provider", "memo"):
             exp[c] = exp[c].map(logic.csv_safe)
         exp.columns = ["구매일", "매장명", "합산그룹", "결제총액(엔)", "소비세(엔)", "세율", "판정",
-                       "면세처리여부", "세관확인", "환급입금", "메모"]
+                       "면세처리여부", "환급회사", "회사등록", "세관확인", "환급입금", "메모"]
         st.download_button("📥 CSV 내보내기", exp.to_csv(index=False).encode("utf-8-sig"),
                            file_name="japan_taxfree.csv", mime="text/csv")
 
@@ -577,7 +614,8 @@ with tab_sim:
     sd = {"date": datetime.now(JST).date().isoformat(), "store": "", "store_group": "",
           "total_yen": 0, "tax_yen": 0, "rate_type": logic.R10, "include": True,
           "is_service": False, "tax_free_done": "yes", "memo": "",
-          "ai_taxfree_mark": False, "tax_estimated": False}
+          "ai_taxfree_mark": False, "tax_estimated": False,
+          "provider": "", "provider_registered": False}
     sv = record_inputs("sim", sd)
     srec = build_rec(sv, sd, source="manual", img_hash="")
     s_errs, s_warns = logic.validate_record(srec)
@@ -596,13 +634,34 @@ with tab_sim:
 
 # ---------- 탭4: 안내 ----------
 with tab_guide:
+    st.subheader("보관 O/X의 의미")
+    st.markdown(
+        "- ⭕ **O 보관하세요**: 면세 충족 추정·확인 필요·합산 대기 영수증. 환급이 끝날 때까지 종이 영수증을 보관하세요.\n"
+        "- ❌ **X 면세용 보관 불필요**: 면세 대상 아님(추정)·집계 제외 영수증. 지출 기록용으로만 필요하면 따로 보관하세요."
+    )
     st.subheader("판정 표시의 의미")
     st.markdown(
         "- ✅ **면세 충족 추정**: 같은 날·같은 매장 합산 세전 금액이 기준을 넘고, 매장에서 면세 처리를 받았다고 확인한 상태\n"
-        "- ⚠️ **확인 필요**: 금액은 충족하지만 면세 처리 여부가 불확실하거나 소비세가 추정값인 상태\n"
+        "- ⚠️ **확인 필요**: 금액은 충족하지만 면세 처리 여부가 불확실하거나 소비세가 추정값이거나 구매일이 미래인 상태\n"
         "- ⏳ **금액 부족**: 같은 날·같은 매장 합산 세전 금액이 아직 기준 미달\n"
-        "- ❌ **대상 아님(추정)**: 서비스 영수증이거나 면세 처리를 받지 않은 일반 결제\n"
+        "- ❌ **대상 아님(추정)**: 서비스 영수증, 면세 처리를 받지 않은 일반 결제, 또는 시행일 이전 구매\n"
         "- 🧾 **집계 제외**: 사용자가 장부 집계에서 뺀 영수증"
+    )
+    st.subheader("환급 방법 가이드 (2026-12-12 확인 기준)")
+    st.markdown(
+        "- **환급 방법·수수료·입금 시기는 법으로 고정돼 있지 않습니다.** 매장 또는 환급 회사가 정하므로, 영수증과 매장 안내를 따르세요.\n"
+        "- **환급 회사가 다르면 회사마다 각각 등록**해야 합니다. 같은 회사면 여러 매장 영수증도 한 번의 등록으로 됩니다.\n"
+        "- 등록은 **영수증·매장 QR로 열린 페이지에서만** 하세요. 검색으로 찾은 사이트에 여권·카드 정보를 넣지 마세요.\n"
+        "- 알려진 등록 기한(2026-12-12 확인 기준, 바뀔 수 있음): J-TaxRefund는 구매일 포함 181일, JPrefund는 구매일로부터 200일. 그 외 회사는 기한 확인이 필요합니다.\n"
+        "- 구매한 날 바로 등록하는 것이 가장 안전합니다. 카드 환급은 본인 명의 카드가 필요할 수 있고, 환율·수수료로 실제 입금액이 줄 수 있습니다."
+    )
+    st.subheader("공항 세관 확인 (출국 전)")
+    st.markdown(
+        f"- 세관 확인은 **구매일로부터 90일 이내**에 합니다. 현재 출국일 설정: {departure.isoformat()}\n"
+        "- **위탁수하물을 맡기기 전**에, 구매한 물품을 모두 소지한 상태로 세관 확인 단말·창구에서 여권을 제시하세요. 맡긴 뒤에는 꺼낼 수 없습니다.\n"
+        "- 확인은 **영수증 단위**입니다. 그 영수증의 물품 중 하나라도 소지하지 않으면 그 영수증 전체가 확인·환급 불가입니다.\n"
+        "- 일본 안에서 먹거나 사용한 물품은 확인·환급 대상이 아닙니다. 해당하면 단말로 진행하지 말고 세관 직원에게 신고하세요.\n"
+        "- 절차 때문에 비행기를 놓쳐도 보상은 없습니다. 공항에 여유 있게 도착하세요."
     )
     st.subheader("이 앱이 하는 일 / 하지 않는 일")
     st.markdown(
@@ -616,7 +675,7 @@ with tab_guide:
     st.subheader("출국 전 공식 안내에서 직접 확인할 항목")
     st.markdown(
         "- [ ] 금액 기준(세전/세후, 이상/초과)과 합산 범위(같은 매장·같은 날)\n"
-        "- [ ] 환급 수단 등록 방법과 기한\n"
+        "- [ ] 환급 회사별 등록 방법과 기한 (이 앱 상단의 등록 현황이 ALL CLEAR인지)\n"
         "- [ ] 공항 세관 확인 절차와 **위탁수하물을 맡기기 전/후 순서**\n"
         "- [ ] 고가품·특정 품목에 대한 별도 규정\n"
         "- [ ] 구입한 물품을 일본 안에서 개봉·사용해도 되는지\n"
